@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status, Depends
 from app.models import ExtractFieldValueRequest, AuthUser
-from app.services.openai import openai_service
+from app.services.mistral import mistral_service
 from app.dependencies import get_current_user
 from typing import Dict, Any
 
@@ -22,7 +22,7 @@ async def extract_field_value(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Field label is required and must be a string")
 
     try:
-        extracted_value = await openai_service.extract_field_value(body.transcript, body.fieldLabel)
+        extracted_value = await mistral_service.extract_field_value(body.transcript, body.fieldLabel)
         return {"value": extracted_value}
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))

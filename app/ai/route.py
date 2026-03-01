@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, status, Depends
 from fastapi.responses import StreamingResponse
 from app.models import AnalyzePostRequest, AnalysisResult, AuthUser, AskQuestionRequest, AskQuestionResponse, GenerateEditRequest, GenerateEditResponse, TextToSpeechRequest
-from app.services.openai import openai_service
+from app.services.mistral import mistral_service
 from app.dependencies import get_current_user
 import io
 
@@ -19,7 +19,7 @@ async def analyze_post(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Post content exceeds maximum length of 50,000 characters.")
 
     try:
-        result = await openai_service.analyze_post(body.postContent, body.existingProfile)
+        result = await mistral_service.analyze_post(body.postContent, body.existingProfile)
         return result
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
@@ -43,7 +43,7 @@ async def ask_question(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="conversationHistory exceeds maximum of 50 messages")
 
     try:
-        result = await openai_service.ask_question(
+        result = await mistral_service.ask_question(
             body.postContent,
             body.conversationHistory,
             body.existingContext,
@@ -76,7 +76,7 @@ async def generate_edit(
       raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="conversationHistory must be an array")
 
     try:
-        result = await openai_service.generate_edit(
+        result = await mistral_service.generate_edit(
             body.text,
             body.prompt,
             body.context,
@@ -99,7 +99,7 @@ async def text_to_speech(
     # Max text length handled by Pydantic model and in service.
 
     try:
-        audio_content = await openai_service.generate_speech(body.text, body.voice)
+        audio_content = await mistral_service.generate_speech(body.text, body.voice)
         return StreamingResponse(io.BytesIO(audio_content), media_type="audio/mpeg")
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

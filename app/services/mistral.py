@@ -1,47 +1,90 @@
 import os
 import json
 from typing import Dict, Any, List, Optional, Literal
-import openai
-from openai import OpenAI
-from app.models import Question, AnalysisResult, ConversationMessage, AskQuestionResponse, GenerateEditResponse
+from io import BytesIO
 
-class OpenAIService:
+from mistralai.async_client import MistralAsyncClient
+from gtts import gTTS
+
+from app.models import (
+    Question,
+    AnalysisResult,
+    ConversationMessage,
+    AskQuestionResponse,
+    GenerateEditResponse,
+)
+
+
+class MistralService:
     def __init__(self):
-        api_key = os.getenv("OPEN_AI_API_KEY")
+        api_key = os.getenv("MISTRAL_API_KEY")
         if not api_key:
-            raise ValueError("OPEN_AI_API_KEY environment variable is not set.")
-        self.openai_client = OpenAI(api_key=api_key)
+            raise ValueError("MISTRAL_API_KEY environment variable is not set.")
+
+        # Allow model override while keeping a sensible default.
+        self.model = os.getenv("MISTRAL_MODEL", "mistral-small-latest")
+        self.client = MistralAsyncClient(api_key=api_key)
+
+    async def _complete(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        response_format: Optional[Dict[str, str]] = None,
+        max_tokens: Optional[int] = None,
+    ):
+        params: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if response_format:
+            params["response_format"] = response_format
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+
+        return await self.client.chat.complete(**params)
 
     async def generate_speech(
         self,
         text: str,
-        voice: Literal["alloy", "echo", "fable", "onyx", "nova", "shimmer"] = "alloy"
-    ) -> bytes: # Return type changed to bytes for audio data
-        mp3 = await self.openai_client.audio.speech.create(
-            model="tts-1",
-            voice=voice,
-            input=text,
-        )
-        return mp3.read() # Read as bytes
+        voice: Literal["alloy", "echo", "fable", "onyx", "nova", "shimmer"] = "alloy",
+    ) -> bytes:
+        """
+        Basic TTS fallback using gTTS (no extra API key required).
+        Voice names are accepted for compatibility but all map to default gTTS voice.
+        """
+        audio_fp = BytesIO()
+        tts = gTTS(text=text, lang="en")
+        tts.write_to_fp(audio_fp)
+        audio_fp.seek(0)
+        return audio_fp.read()
 
     async def ask_question(
         self,
         post_content: str,
         conversation_history: List[ConversationMessage],
         existing_context: Optional[Dict[str, str]] = None,
-        missing_fields: Optional[List[str]] = None
+        missing_fields: Optional[List[str]] = None,
     ) -> AskQuestionResponse:
-        # Build context section from existing profile data
         existing_data_section = ""
         if existing_context and len(existing_context) > 0:
-            context_parts = [f"- {key}: {value}" for key, value in existing_context.items() if value and value.strip()]
+            context_parts = [
+                f"- {key}: {value}"
+                for key, value in existing_context.items()
+                if value and value.strip()
+            ]
             if len(context_parts) > 0:
-                existing_data_section = "\n\nWE ALREADY KNOW THIS ABOUT THE USER (do NOT ask about these):\n" + "\n".join(context_parts)
+                existing_data_section = (
+                    "\n\nWE ALREADY KNOW THIS ABOUT THE USER (do NOT ask about these):\n"
+                    + "\n".join(context_parts)
+                )
 
-        # Build missing fields section
         missing_fields_section = ""
         if missing_fields and len(missing_fields) > 0:
-            missing_fields_section = "\n\nFIELDS WE STILL NEED (prioritize asking about these):\n" + "\n".join([f"- {f}" for f in missing_fields])
+            missing_fields_section = (
+                "\n\nFIELDS WE STILL NEED (prioritize asking about these):\n"
+                + "\n".join([f"- {f}" for f in missing_fields])
+            )
 
         system_prompt = f"""You are a helpful assistant gathering context to personalize content for a user.
 
@@ -73,33 +116,28 @@ Current conversation length: {len(conversation_history)} messages
 
 {('If we have sufficient profile data for this post, respond with ONLY "READY_TO_GENERATE". Otherwise, ask your first question about critical missing context.' if len(conversation_history) == 0 else 'Ask your next question about critical missing info, or respond with ONLY "READY_TO_GENERATE" if you have enough context.')}"""
 
-        messages_for_openai = [
+        messages_for_mistral = [
             {"role": "system", "content": system_prompt},
-            *([{"role": msg.role, "content": msg.content} for msg in conversation_history])
+            *(
+                [{"role": msg.role, "content": msg.content} for msg in conversation_history]
+            ),
         ]
 
         try:
-            completion = await self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=messages_for_openai,
+            completion = await self._complete(
+                messages_for_mistral,
                 temperature=0.7,
             )
 
             response_content = completion.choices[0].message.content.strip()
             if not response_content:
-                raise ValueError("OpenAI API returned an empty response.")
+                raise ValueError("Mistral API returned an empty response.")
 
-            # Check if response contains READY_TO_GENERATE (be lenient with AI being chatty)
             if "READY_TO_GENERATE" in response_content:
                 return AskQuestionResponse(ready=True)
-            else:
-                return AskQuestionResponse(ready=False, question=response_content)
-
-        except openai.APIError as e:
-            print(f"OpenAI API Error: {e}")
-            raise ValueError(f"OpenAI API error: {e.code} - {e.message}") from e
+            return AskQuestionResponse(ready=False, question=response_content)
         except Exception as e:
-            print(f"Unexpected error in ask_question: {e}")
+            print(f"Mistral ask_question error: {e}")
             raise
 
     async def generate_edit(
@@ -108,19 +146,22 @@ Current conversation length: {len(conversation_history)} messages
         prompt: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
         conversation_history: Optional[List[ConversationMessage]] = None,
-        similarity: Optional[int] = None # 0-100
+        similarity: Optional[int] = None,  # 0-100
     ) -> GenerateEditResponse:
         context_section = ""
         if context and len(context) > 0:
             parts = []
             for key, value in context.items():
-                if isinstance(value, str) and "?" in key: # If key looks like a question (contains "?"), format as Q&A
+                if isinstance(value, str) and "?" in key:
                     parts.append(f"Q: {key}\nA: {value}")
-                else: # Otherwise format as key-value
+                else:
                     parts.append(f"{key}: {value}")
-            context_section = "\n\nIMPORTANT USER CONTEXT:\n" + "\n\n".join(parts) + "\n\nUse this context to make the content authentic, personalized, and relevant to the user's specific situation."
+            context_section = (
+                "\n\nIMPORTANT USER CONTEXT:\n"
+                + "\n\n".join(parts)
+                + "\n\nUse this context to make the content authentic, personalized, and relevant to the user's specific situation."
+            )
 
-        # Build similarity instruction
         similarity_instruction = ""
         if similarity is not None:
             extra_instructions = ""
@@ -148,7 +189,12 @@ At {similarity}% similarity, adjust how much you change the structure, sentences
 
         system_prompt = ""
         if prompt:
-            system_prompt = f"You are a content editor. The conversation history shows previous edits that have ALREADY been applied. Only apply the LATEST user instruction - do NOT re-apply previous changes. Return ONLY the edited content with no explanations.{context_section}{similarity_instruction}"
+            system_prompt = (
+                "You are a content editor. The conversation history shows previous edits that have ALREADY been applied. "
+                "Only apply the LATEST user instruction - do NOT re-apply previous changes. "
+                "Return ONLY the edited content with no explanations."
+                f"{context_section}{similarity_instruction}"
+            )
         elif context and len(context) > 0:
             system_prompt = f"""You are a content personalization expert. Your job is to adapt the provided post to make it feel like it was written BY the user FOR their specific audience.
 
@@ -173,31 +219,33 @@ IMPORTANT RULES:
 4. The goal is to learn from the winning pattern, not personalize it
 5. KEEP approximately the same word count as the original (within 10-20%){similarity_instruction}"""
 
-        messages_for_openai: List[Dict[str, str]] = [
+        messages_for_mistral: List[Dict[str, str]] = [
             {"role": "system", "content": system_prompt},
         ]
 
         text_message = ""
         if prompt:
-            text_message = f"Here is the current text:\n\n{text}\n\nEdit instruction: {prompt}"
+            text_message = (
+                f"Here is the current text:\n\n{text}\n\nEdit instruction: {prompt}"
+            )
         else:
             text_message = f"Here is the text to edit:\n\n{text}"
 
-        messages_for_openai.append({"role": "user", "content": text_message})
+        messages_for_mistral.append({"role": "user", "content": text_message})
 
         if conversation_history:
-            messages_for_openai.extend([{"role": msg.role, "content": msg.content} for msg in conversation_history])
+            messages_for_mistral.extend(
+                [{"role": msg.role, "content": msg.content} for msg in conversation_history]
+            )
 
         try:
-            completion = await self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=messages_for_openai,
+            completion = await self._complete(
+                messages_for_mistral,
                 temperature=0.7,
             )
 
             suggested_text = completion.choices[0].message.content or ""
 
-            # Calculate actual additions/deletions by comparing words
             original_words = set(text.lower().split())
             suggested_words = set(suggested_text.lower().split())
 
@@ -210,20 +258,22 @@ IMPORTANT RULES:
                 additions=additions,
                 deletions=deletions,
             )
-
-        except openai.APIError as e:
-            print(f"OpenAI API Error: {e}")
-            raise ValueError(f"OpenAI API error: {e.code} - {e.message}") from e
         except Exception as e:
-            print(f"Unexpected error in generate_edit: {e}")
+            print(f"Mistral generate_edit error: {e}")
             raise
 
-    async def analyze_post(self, post_content: str, existing_profile: Optional[Dict[str, Any]] = None) -> AnalysisResult:
+    async def analyze_post(
+        self, post_content: str, existing_profile: Optional[Dict[str, Any]] = None
+    ) -> AnalysisResult:
         profile_context = ""
         if existing_profile and len(existing_profile) > 0:
-            known = [f"{k}: {v}" for k, v in existing_profile.items() if v and str(v).strip()]
+            known = [
+                f"{k}: {v}" for k, v in existing_profile.items() if v and str(v).strip()
+            ]
             if known:
-                profile_context = f"\n\nWE ALREADY KNOW ABOUT THE USER:\n{'; '.join(known)}\n\nDO NOT ask about things we already know."
+                profile_context = (
+                    f"\n\nWE ALREADY KNOW ABOUT THE USER:\n{'; '.join(known)}\n\nDO NOT ask about things we already know."
+                )
 
         messages = [
             {
@@ -256,43 +306,38 @@ Rules:
 - If post mentions a specific experience, ask about THEIR similar experience
 - Max 3 questions
 - Keep questions short and conversational
-- If post is generic/motivational and we have their name, return empty questions array{profile_context}"""
+- If post is generic/motivational and we have their name, return empty questions array{profile_context}""",
             },
             {
                 "role": "user",
-                "content": f"Analyze this post:\n\n{post_content}"
-            }
+                "content": f"Analyze this post:\n\n{post_content}",
+            },
         ]
 
         try:
-            completion = await self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=messages,
+            completion = await self._complete(
+                messages,
                 temperature=0.3,
-                response_format={"type": "json_object"}
+                response_format={"type": "json_object"},
             )
 
             response_content = completion.choices[0].message.content
             if not response_content:
-                raise ValueError("OpenAI API returned an empty response.")
+                raise ValueError("Mistral API returned an empty response.")
 
             parsed_response = json.loads(response_content)
-            
-            # Ensure the structure matches AnalysisResult
+
             return AnalysisResult(
                 analysis=parsed_response.get("analysis", "Unable to analyze"),
                 dataPoints=parsed_response.get("dataPoints", []),
-                questions=[Question(**q) for q in parsed_response.get("questions", [])]
+                questions=[Question(**q) for q in parsed_response.get("questions", [])],
             )
         except json.JSONDecodeError as e:
             print(f"JSON Decode Error: {e}")
             print(f"Raw response: {response_content}")
-            raise ValueError("Failed to parse OpenAI response as JSON.") from e
-        except openai.APIError as e:
-            print(f"OpenAI API Error: {e}")
-            raise ValueError(f"OpenAI API error: {e.code} - {e.message}") from e
+            raise ValueError("Failed to parse Mistral response as JSON.") from e
         except Exception as e:
-            print(f"Unexpected error in analyze_post: {e}")
+            print(f"Mistral analyze_post error: {e}")
             raise
 
     async def extract_field_value(self, transcript: str, field_label: str) -> str:
@@ -311,28 +356,24 @@ Field: "Industry" | User says: "we're in SaaS" → Extract: "SaaS"
 Field: "Location" | User says: "I'm based in San Francisco" → Extract: "San Francisco"
 Field: "Total Users" | User says: "we have about 1000 users" → Extract: "1000"
 
-Return ONLY the extracted value, nothing else."""
+Return ONLY the extracted value, nothing else.""",
             },
             {
                 "role": "user",
-                "content": f"Field: \"{field_label}\"\nUser said: \"{transcript}\"\n\nExtract the value:"
-            }
+                "content": f'Field: "{field_label}"\nUser said: "{transcript}"\n\nExtract the value:',
+            },
         ]
 
         try:
-            completion = await self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=messages,
+            completion = await self._complete(
+                messages,
                 temperature=0.3,
                 max_tokens=100,
             )
             return completion.choices[0].message.content.strip() or transcript
-        except openai.APIError as e:
-            print(f"OpenAI API Error: {e}")
-            raise ValueError(f"OpenAI API error: {e.code} - {e.message}") from e
         except Exception as e:
-            print(f"Unexpected error in extract_field_value: {e}")
+            print(f"Mistral extract_field_value error: {e}")
             raise
 
-# Singleton instance
-openai_service = OpenAIService()
+
+mistral_service = MistralService()

@@ -12,6 +12,10 @@ Setup instructions
   pip install -r app/requirements.txt
 
   # Run the backend
+  # Set your Mistral API key (replace with your own secret)
+  export MISTRAL_API_KEY=12DD0BAB-DD8E-43AD-9835-F1377E3B6202
+  # Optional: override the default model
+  # export MISTRAL_MODEL=mistral-large-latest
   uvicorn app.main:app --reload
 
   Terminal 2 — Frontend (Next.js on port 3000)
@@ -30,3 +34,7 @@ Setup instructions
 
 Login user id: pierre.gabaix@gmail.com
 Login password id: pierre.gabaix@gmail.com
+
+Notes
+- AI provider is now Mistral (no OpenAI dependency). All chat/analysis/edit calls use `mistral-small-latest` by default.
+- Text-to-speech now uses `gTTS` as a fallback (no extra API key). Requires internet access. Voice choices are accepted but map to the default gTTS English voice.
